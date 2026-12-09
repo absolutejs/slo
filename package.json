@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/slo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Storage-neutral SLO, error-budget, burn-rate, release-gate, and incident-decision primitives for AbsoluteJS.",
   "repository": {
     "type": "git",
@@ -24,7 +24,7 @@
     "changelog.json",
     "dist"
   ],
-  "license": "BSL-1.1",
+  "license": "BUSL-1.1",
   "publishConfig": {
     "access": "public"
   },
