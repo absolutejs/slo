@@ -1,0 +1,23 @@
+{
+  "contract": 2,
+  "identity": {
+    "name": "@absolutejs/slo",
+    "category": "observability",
+    "tagline": "Evaluate service objectives and error budgets for releases",
+    "description": "Storage-neutral SLO, error-budget, burn-rate, release-gate, and incident-decision primitives for AbsoluteJS.",
+    "docsUrl": "https://github.com/absolutejs/slo"
+  },
+  "discovery": {
+    "intents": ["evaluate service objectives and error budgets for releases"],
+    "keywords": ["observability", "slo"]
+  },
+  "integration": {
+    "mode": "code-first",
+    "description": "Import @absolutejs/slo in application code."
+  },
+  "settings": {
+    "type": "object",
+    "properties": {}
+  },
+  "wiring": []
+}
