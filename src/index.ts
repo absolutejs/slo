@@ -1,17 +1,19 @@
+import * as rules from "./rules";
+import { requireValid } from "./rules";
 export type SloDefinition = {
   id: string;
   minimumSamples?: number;
   objective: number;
   windowMs: number;
 };
-
 export type SloMeasurement = {
+  start: number;
   end: number;
   good: number;
-  start: number;
   total: number;
+  /** Collector attests that no interval in the requested window is missing. */
+  complete: boolean;
 };
-
 export type SloEvaluation = {
   allowedBad: number;
   budgetConsumed: number;
@@ -23,200 +25,308 @@ export type SloEvaluation = {
   observedBad: number;
   status: "at-risk" | "exhausted" | "healthy" | "insufficient-data";
 };
-
-export type BurnRateWindow = {
-  evaluation: SloEvaluation;
-  name: string;
+export type BurnRateWindow = { name: string; evaluation: SloEvaluation };
+export type BurnRatePair = {
+  windows: readonly BurnRateWindow[];
+  criticalThreshold?: number;
+  warningThreshold?: number;
 };
-
+export type SloDecisionPolicy = {
+  maxAgeMs: number;
+  /** Epoch milliseconds. Read once per decision. */
+  now?: () => number;
+  /** false explicitly selects a budget-only decision. */
+  burn: false | readonly BurnRatePair[];
+};
 export type BurnRateDecision = {
-  evidence: Array<{ burnRate: number; name: string; status: string }>;
-  severity: "critical" | "none" | "warning";
+  evidence: Array<{
+    name: string;
+    burnRate: number;
+    status: SloEvaluation["status"];
+  }>;
+  severity: "unknown" | "none" | "warning" | "critical";
   triggered: boolean;
+  reason: string;
 };
-
 export type SloReleaseGate = {
   evidence: Array<{ label: string; value: string }>;
   reason: string;
   status: "fail" | "pass" | "warn";
 };
-
 export type SloIncidentDecision = {
   action: "hold" | "open" | "resolve";
   reason: string;
 };
 
-const assertDefinition = (definition: SloDefinition) => {
-  if (!definition.id.trim()) throw new Error("SLO id is required");
-  if (
-    !Number.isFinite(definition.objective) ||
-    definition.objective <= 0 ||
-    definition.objective >= 1
-  )
-    throw new Error("SLO objective must be between zero and one");
-  if (!Number.isFinite(definition.windowMs) || definition.windowMs <= 0)
-    throw new Error("SLO window must be positive");
-  if ((definition.minimumSamples ?? 1) < 1)
-    throw new Error("SLO minimum samples must be positive");
-};
-
-const assertMeasurement = (measurement: SloMeasurement) => {
-  if (
-    !Number.isFinite(measurement.good) ||
-    !Number.isFinite(measurement.total) ||
-    measurement.good < 0 ||
-    measurement.total < 0 ||
-    measurement.good > measurement.total
-  )
-    throw new Error("SLO measurement counts are invalid");
-  if (
-    !Number.isFinite(measurement.start) ||
-    !Number.isFinite(measurement.end) ||
-    measurement.end <= measurement.start
-  )
-    throw new Error("SLO measurement window is invalid");
-};
-
-export const evaluateSlo = (
-  definition: SloDefinition,
-  measurement: SloMeasurement,
-): SloEvaluation => {
-  assertDefinition(definition);
-  assertMeasurement(measurement);
-  const minimumSamples = definition.minimumSamples ?? 1;
-  const compliance =
-    measurement.total === 0 ? 0 : measurement.good / measurement.total;
-  const observedBad = measurement.total - measurement.good;
-  const allowedBad = measurement.total * (1 - definition.objective);
-  const budgetConsumed =
-    allowedBad === 0
-      ? observedBad === 0
-        ? 0
-        : Infinity
-      : observedBad / allowedBad;
-  const budgetRemaining = Math.max(0, 1 - budgetConsumed);
-  const burnRate = budgetConsumed;
-  const status =
-    measurement.total < minimumSamples
-      ? "insufficient-data"
-      : budgetConsumed > 1
-        ? "exhausted"
-        : budgetRemaining <= 0.25
-          ? "at-risk"
-          : "healthy";
-
+// Compare counts against the decimal objective directly. For example, 1 - 0.99
+// in binary floating point otherwise grants a sliver of extra error budget.
+function budget(objective: number, total: number, bad: number) {
+  const [digits, exponent] = String(objective).split("e");
+  const scale = (digits!.split(".")[1]?.length ?? 0) - Number(exponent ?? 0);
+  const unit = 10n ** BigInt(scale);
+  const allowance = BigInt(total) * (unit - BigInt(digits!.replace(".", "")));
+  const spent = BigInt(bad) * unit;
+  const allowedBad = Number(allowance + "e-" + scale);
+  const consumed = total ? bad / allowedBad : 0;
   return {
     allowedBad,
-    budgetConsumed,
-    budgetRemaining,
-    burnRate,
-    compliance,
+    consumed,
+    exhausted: spent >= allowance,
+    atRisk: spent * 4n >= allowance * 3n,
+  };
+}
+export function evaluateSlo(
+  input: SloDefinition,
+  sample: SloMeasurement,
+): SloEvaluation {
+  const definition = { ...input },
+    measurement = { ...sample };
+  const { id, objective, windowMs, minimumSamples = 1 } = definition;
+  const { good, total, start, end, complete } = measurement;
+  requireValid(rules.definition(id, objective, windowMs, minimumSamples));
+  requireValid(rules.measurement(good, total, start, end));
+  const observedBad = total - good;
+  const { allowedBad, consumed, exhausted, atRisk } = budget(
+    objective,
+    total,
+    observedBad,
+  );
+  const insufficient =
+    rules.coverage(complete, start, end, windowMs) || total < minimumSamples;
+  return {
     definition,
     measurement,
     observedBad,
-    status,
+    allowedBad,
+    compliance: total ? good / total : 0,
+    budgetConsumed: consumed,
+    burnRate: consumed,
+    budgetRemaining: Math.max(0, 1 - consumed),
+    status: insufficient
+      ? "insufficient-data"
+      : exhausted
+        ? "exhausted"
+        : atRisk
+          ? "at-risk"
+          : "healthy",
   };
-};
-
-export const evaluateBurnRates = (input: {
-  criticalThreshold?: number;
-  warningThreshold?: number;
-  windows: readonly BurnRateWindow[];
-}): BurnRateDecision => {
-  if (input.windows.length === 0)
-    throw new Error("At least one burn-rate window is required");
-  const eligible = input.windows.filter(
-    ({ evaluation }) => evaluation.status !== "insufficient-data",
+}
+class EvidenceError extends Error {}
+function ensure(ok: unknown, reason: string): asserts ok {
+  if (!ok) throw new EvidenceError(reason);
+}
+function reason(error: unknown) {
+  return error instanceof EvidenceError
+    ? error.message
+    : "Invalid SLO evidence or decision policy.";
+}
+function clock(policy: SloDecisionPolicy) {
+  requireValid(rules.freshness(policy.maxAgeMs));
+  const now = policy.now === undefined ? Date.now() : policy.now();
+  ensure(rules.whole(now, 0), "Invalid decision clock.");
+  return now;
+}
+// Recompute derived values, even for JSON snapshots supplied by another process.
+function verify(value: SloEvaluation, now: number, age: number) {
+  const actual = evaluateSlo(value.definition, value.measurement);
+  ensure(
+    actual.status !== "insufficient-data",
+    "Incomplete window coverage or insufficient samples.",
   );
-  const criticalThreshold = input.criticalThreshold ?? 6;
-  const warningThreshold = input.warningThreshold ?? 2;
-  const critical =
-    eligible.length >= 2 &&
-    eligible.every(
-      ({ evaluation }) => evaluation.burnRate >= criticalThreshold,
+  ensure(actual.measurement.end <= now, "Measurement ends in the future.");
+  ensure(now - actual.measurement.end <= age, "Measurement is stale.");
+  for (const key of [
+    "allowedBad",
+    "budgetConsumed",
+    "budgetRemaining",
+    "burnRate",
+    "compliance",
+    "observedBad",
+    "status",
+  ] as const) {
+    ensure(
+      value[key] === actual[key],
+      "Derived SLO values disagree with the measurement.",
     );
-  const warning = eligible.some(
-    ({ evaluation }) => evaluation.burnRate >= warningThreshold,
+  }
+  return actual;
+}
+function checkWindows(values: SloEvaluation[]) {
+  const ordered = values.sort(
+    (a, b) => a.definition.windowMs - b.definition.windowMs,
   );
-  const severity = critical ? "critical" : warning ? "warning" : "none";
-
-  return {
-    evidence: input.windows.map(({ evaluation, name }) => ({
-      burnRate: evaluation.burnRate,
-      name,
-      status: evaluation.status,
-    })),
-    severity,
-    triggered: severity !== "none",
-  };
-};
-
-export const sloReleaseGate = (
-  evaluation: SloEvaluation,
-  burn?: BurnRateDecision,
-): SloReleaseGate => {
-  const evidence = [
-    {
-      label: "Compliance",
-      value: `${Math.round(evaluation.compliance * 10_000) / 100}%`,
-    },
-    {
-      label: "Error budget remaining",
-      value: `${Math.round(evaluation.budgetRemaining * 10_000) / 100}%`,
-    },
-    ...(burn ? [{ label: "Burn severity", value: burn.severity }] : []),
-  ];
-  if (evaluation.status === "exhausted" || burn?.severity === "critical")
-    return {
-      evidence,
-      reason:
-        "The service-level error budget is exhausted or burning critically",
-      status: "fail",
-    };
-  if (
-    evaluation.status === "insufficient-data" ||
-    evaluation.status === "at-risk" ||
-    burn?.severity === "warning"
-  )
-    return {
-      evidence,
-      reason:
-        "The service-level objective needs more evidence or budget review",
-      status: "warn",
-    };
-
+  for (let i = 1; i < ordered.length; i++) {
+    const a = ordered[i - 1]!,
+      b = ordered[i]!;
+    ensure(
+      a.definition.id === b.definition.id &&
+        a.definition.objective === b.definition.objective &&
+        a.measurement.end === b.measurement.end,
+      "Windows must share one SLO, objective and end time.",
+    );
+    ensure(
+      a.measurement.good <= b.measurement.good &&
+        a.observedBad <= b.observedBad,
+      "Nested window counts disagree.",
+    );
+    if (a.definition.windowMs === b.definition.windowMs)
+      ensure(
+        a.measurement.good === b.measurement.good &&
+          a.measurement.total === b.measurement.total,
+        "Repeated windows disagree.",
+      );
+  }
+}
+function burnDecision(
+  pairs: SloDecisionPolicy["burn"],
+  now: number,
+  age: number,
+  base?: SloEvaluation,
+): BurnRateDecision {
+  ensure(
+    Array.isArray(pairs) && pairs.length > 0,
+    "Choose budget-only mode or supply every burn pair.",
+  );
+  const evidence: BurnRateDecision["evidence"] = [];
+  const values = base ? [base] : [];
+  const names = new Map<string, number>();
+  let critical = false,
+    warning = false;
+  for (const pair of pairs as readonly BurnRatePair[]) {
+    const { windows, warningThreshold = 2, criticalThreshold = 6 } = pair;
+    requireValid(rules.thresholds(warningThreshold, criticalThreshold));
+    ensure(
+      Array.isArray(windows) && windows.length === 2,
+      "Each burn pair requires two windows.",
+    );
+    const durations = new Set<number>();
+    let sustained = true;
+    for (const { name, evaluation } of windows) {
+      ensure(rules.name(name), "Name each burn window.");
+      const current = verify(evaluation, now, age);
+      const duration = current.definition.windowMs;
+      ensure(
+        !durations.has(duration),
+        "Use distinct durations in each burn pair.",
+      );
+      ensure(
+        !names.has(name.trim()) || names.get(name.trim()) === duration,
+        "A burn window name must identify one duration.",
+      );
+      names.set(name.trim(), duration);
+      durations.add(duration);
+      values.push(current);
+      evidence.push({
+        name,
+        burnRate: current.burnRate,
+        status: current.status,
+      });
+      sustained &&= current.burnRate >= criticalThreshold;
+      warning ||= current.burnRate >= warningThreshold;
+    }
+    critical ||= sustained;
+  }
+  checkWindows(values);
   return {
     evidence,
-    reason: "The service-level objective has healthy error-budget headroom",
-    status: "pass",
+    severity: critical ? "critical" : warning ? "warning" : "none",
+    triggered: critical || warning,
+    reason: "All configured burn pairs verified.",
   };
-};
-
-export const sloIncidentDecision = (input: {
-  burn?: BurnRateDecision;
-  evaluation: SloEvaluation;
-  incidentOpen: boolean;
-}): SloIncidentDecision => {
-  const unhealthy =
-    input.evaluation.status === "exhausted" ||
-    input.burn?.severity === "critical";
-  if (unhealthy && !input.incidentOpen)
+}
+export function evaluateBurnRates(
+  input: SloDecisionPolicy & { burn: readonly BurnRatePair[] },
+): BurnRateDecision {
+  try {
+    return burnDecision(input.burn, clock(input), input.maxAgeMs);
+  } catch (error) {
     return {
-      action: "open",
-      reason: "SLO error-budget exhaustion requires operator attention",
+      severity: "unknown",
+      triggered: false,
+      evidence: [],
+      reason: reason(error),
     };
-  if (
-    input.incidentOpen &&
-    input.evaluation.status === "healthy" &&
-    (!input.burn || input.burn.severity === "none")
-  )
+  }
+}
+function decide(
+  evaluation: SloEvaluation,
+  policy: SloDecisionPolicy,
+): { gate: SloReleaseGate; valid: boolean } {
+  try {
+    const now = clock(policy);
+    const current = verify(evaluation, now, policy.maxAgeMs);
+    const burn =
+      policy.burn === false
+        ? undefined
+        : burnDecision(policy.burn, now, policy.maxAgeMs, current);
+    const evidence = [
+      {
+        label: "Compliance",
+        value: (current.compliance * 100).toFixed(2) + "%",
+      },
+      {
+        label: "Error budget remaining",
+        value: (current.budgetRemaining * 100).toFixed(2) + "%",
+      },
+      { label: "Burn severity", value: burn?.severity ?? "budget-only" },
+      {
+        label: "Measurement age (ms)",
+        value: String(now - current.measurement.end),
+      },
+    ];
+    if (current.status === "exhausted" || burn?.severity === "critical")
+      return {
+        valid: true,
+        gate: {
+          evidence,
+          status: "fail",
+          reason: "Error budget exhausted or critical burn detected.",
+        },
+      };
+    if (current.status === "at-risk" || burn?.severity === "warning")
+      return {
+        valid: true,
+        gate: {
+          evidence,
+          status: "warn",
+          reason: "Review budget headroom and burn rates.",
+        },
+      };
     return {
-      action: "resolve",
-      reason: "The SLO and burn-rate windows have recovered",
+      valid: true,
+      gate: {
+        evidence,
+        status: "pass",
+        reason: "Verified healthy error-budget headroom.",
+      },
     };
-
-  return {
-    action: "hold",
-    reason: "The current incident state remains consistent with SLO evidence",
-  };
-};
+  } catch (error) {
+    return {
+      valid: false,
+      gate: { status: "fail", evidence: [], reason: reason(error) },
+    };
+  }
+}
+export function sloReleaseGate(
+  evaluation: SloEvaluation,
+  policy: SloDecisionPolicy,
+): SloReleaseGate {
+  return decide(evaluation, policy).gate;
+}
+export function sloIncidentDecision(
+  input: SloDecisionPolicy & {
+    evaluation: SloEvaluation;
+    incidentOpen: boolean;
+  },
+): SloIncidentDecision {
+  if (typeof input?.incidentOpen !== "boolean")
+    return { action: "hold", reason: "Unknown incident state." };
+  const { gate, valid } = decide(input.evaluation, input);
+  const action =
+    valid && gate.status === "fail" && !input.incidentOpen
+      ? "open"
+      : gate.status === "pass" && input.incidentOpen
+        ? "resolve"
+        : "hold";
+  return { action, reason: gate.reason };
+}

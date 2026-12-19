@@ -13,7 +13,7 @@
   },
   "integration": {
     "mode": "code-first",
-    "description": "Import @absolutejs/slo in application code."
+    "description": "Evaluate full-window counts with evaluateSlo. Set maxAgeMs and a burn policy for sloReleaseGate and sloIncidentDecision. Run absolute doctor --slo to inspect static inputs."
   },
   "settings": {
     "type": "object",

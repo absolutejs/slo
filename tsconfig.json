@@ -1,9 +1,7 @@
 {
   "compilerOptions": {
     "exactOptionalPropertyTypes": true,
-    "lib": [
-      "ES2023"
-    ],
+    "lib": ["ES2023"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "noEmit": true,
@@ -11,9 +9,5 @@
     "strict": true,
     "target": "ES2022"
   },
-  "include": [
-    "src",
-    "tests",
-    "changelog/**/*"
-  ]
+  "include": ["src", "tests", "changelog/**/*"]
 }
