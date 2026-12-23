@@ -66,3 +66,11 @@ A pair is critical when both burn rates reach criticalThreshold (default 6). Eit
 - Decisions recompute metrics from the supplied snapshots. The host must authenticate the collector, bind the intended service and scope, and preserve the configured policy. No database or network calls are made.
 
 Run `absolute doctor --slo` or `absolute-doctor --slo` to check supported source calls. Doctor leaves dynamic inputs to runtime validation.
+
+## Health
+
+`@absolutejs/slo` has no health checks of its own, and needs none: it computes
+budgets, burn rates, release gates and incident decisions from numbers you pass
+in, with no I/O and nothing that can fail on its own. Its results are health
+signals themselves; to put one on a status page, return it from a check you add
+to `@absolutejs/health`.
